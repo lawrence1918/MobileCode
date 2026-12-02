@@ -12,7 +12,7 @@
 
 ## 演示视频
 
-https://github.com/lawrence1918/MobileCode/raw/main/docs/media/MobileCode.mp4
+https://github.com/user-attachments/assets/6c7c6492-de10-4e00-9c94-8b2702e55779
 
 > 如果播放器未加载，可[下载演示视频](docs/media/MobileCode.mp4)。
 

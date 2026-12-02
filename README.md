@@ -12,7 +12,7 @@
 
 ## Demo
 
-https://github.com/lawrence1918/MobileCode/raw/main/docs/media/MobileCode.mp4
+https://github.com/user-attachments/assets/6c7c6492-de10-4e00-9c94-8b2702e55779
 
 > If the player doesn't load, [download the demo video](docs/media/MobileCode.mp4).
 
