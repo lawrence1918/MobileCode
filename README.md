@@ -6,6 +6,11 @@
 
 # MobileCode
 
+<p align="center">
+  <a href="https://github.com/lawrence1918/MobileCode/releases/latest"><img alt="Release" src="https://img.shields.io/github/v/release/lawrence1918/MobileCode?label=release"></a>
+  <a href="https://github.com/lawrence1918/MobileCode/actions/workflows/release.yml"><img alt="Build" src="https://github.com/lawrence1918/MobileCode/actions/workflows/release.yml/badge.svg"></a>
+</p>
+
 > **A local Debian ARM64 virtual machine + native SwiftUI multi-agent coding workbench for iOS / iPadOS**
 >
 > Run the official **Claude Code, Codex, Antigravity CLI (`agy`), OpenCode and DSH (`dsh`)** together with a full Linux ARM64 toolchain (Node.js / Git / Python / uv / ripgrep) directly on your iPhone or iPad. A native control plane, real-time permission approvals, Git worktree isolation, a send queue and screen-off background keep-alive make true cloud-free vibe coding on mobile possible.
@@ -120,6 +125,8 @@ https://github.com/user-attachments/assets/6c7c6492-de10-4e00-9c94-8b2702e55779
 
 ```text
 mobilecode/
+├── .github/workflows/
+│   └── release.yml             # CI: builds the VM, dsh bundle and IPA; publishes releases
 ├── app/
 │   ├── MobileCode.xcodeproj        # iOS / iPadOS main project (with the Embed Engine build phase)
 │   ├── MobileCodeApp/              # App entry point and assets (including AppIcon)
@@ -150,7 +157,29 @@ mobilecode/
 
 ## 2. Installation
 
-### 2.1 Prerequisites
+> **Recommended: use the prebuilt files from [Releases](https://github.com/lawrence1918/MobileCode/releases/latest).** Every release is built from source by [GitHub Actions](.github/workflows/release.yml) and contains a ready-to-sideload IPA with the VM engine embedded. Building from source (2.2) is only needed if you want to modify the app.
+
+### 2.1 Install the prebuilt release (recommended)
+
+| Release asset | Purpose |
+| --- | --- |
+| `MobileCode-<version>.ipa` | The app, with the QEMU engine, Linux kernel `Image` and `base-debian-arm64.qcow2` embedded. Ad-hoc signed with `get-task-allow` + `increased-memory-limit`. |
+| `dsh-linux-arm64-<version>.tar.gz` | Optional offline `dsh` bundle (with its own Node.js runtime). |
+| `Image`, `kernel.config`, `base-debian-arm64.qcow2` | Guest kernel and Debian base image (already inside the IPA; for reference and custom builds). |
+| `SHA256SUMS.txt` | Checksums. |
+
+1. **Download** `MobileCode-<version>.ipa` from the [latest release](https://github.com/lawrence1918/MobileCode/releases/latest).
+2. **Sideload it** with **SideStore** / **AltStore** using your own Apple ID, or import it into **LiveContainer**. A free Apple ID signature lasts 7 days; SideStore / AltStore refresh it automatically.
+3. **Set up JIT** (needed for the VM to run at full speed): install **StikDebug** and **LocalDevVPN** on the device and enable StikDebug's UTM (`brk #0x69`) script for MobileCode — see [3.1](#31-launch-the-app-and-activate-jit). Without JIT you can still use **Native API Only** mode.
+4. **Optional – offline `dsh`**: download `dsh-linux-arm64-<version>.tar.gz`, save it to the Files app, then import it in MobileCode under **Settings → Agent Harness → Import archive**.
+
+> `increased-memory-limit` only takes effect if the App ID you sign with has it enabled (paid developer account, or [GetMoreRam](https://github.com/hugeBlack/GetMoreRam) for free accounts). Otherwise the VM just gets less RAM automatically.
+
+### 2.2 Build from source (optional)
+
+The [Build & Release workflow](.github/workflows/release.yml) runs exactly these steps in CI (`ubuntu-24.04-arm` for the kernel / image, `xcode-27` for the IPA); pushing a `v*` tag publishes a new release.
+
+#### 2.2.1 Prerequisites
 
 | Item | Requirement |
 | --- | --- |
@@ -160,9 +189,11 @@ mobilecode/
 | **Self-signing / JIT without a computer (recommended)** | **StikDebug** on the device (with the UTM `brk #0x69` script enabled) + **LocalDevVPN** |
 | **Rebuilding the guest image / kernel (optional)** | Docker / OrbStack (`linux/arm64`) + Go 1.22+ |
 
-### 2.2 Step 1: Clone the repo and import the QEMU engine
+#### 2.2.2 Step 1: Clone the repo and import the QEMU engine
 
 Get the `sysroot-ios-arm64` directory from [UTM Releases / Actions](https://github.com/utmapp/UTM), then run the script to copy its QEMU frameworks into `app/Vendor/QEMU/Frameworks`:
+
+> Shortcut: the exact frameworks used by CI are published as `qemu-ios-frameworks.zip` in the [`deps-qemu-ios`](https://github.com/lawrence1918/MobileCode/releases/tag/deps-qemu-ios) build-dependency release — unzip it into `app/Vendor/QEMU/` instead of running the script.
 
 ```bash
 git clone https://github.com/lawrence1918/MobileCode.git
@@ -172,7 +203,7 @@ cd MobileCode
 ./scripts/vendor-qemu-ios.sh /path/to/sysroot-ios-arm64
 ```
 
-### 2.3 Step 2: Prepare the Linux kernel and Debian base image
+#### 2.2.3 Step 2: Prepare the Linux kernel and Debian base image
 
 The Xcode build phase `scripts/embed-engine.sh` bundles the kernel `Image` and the base image `base-debian-arm64.qcow2` from `dist/` automatically. If `dist/` doesn't contain them yet, build them:
 
@@ -189,7 +220,7 @@ The Xcode build phase `scripts/embed-engine.sh` bundles the kernel `Image` and t
 
 > If you already have prebuilt `dist/Image` and `dist/base-debian-arm64.qcow2`, skip this step. Without them the app runs in demo mode.
 
-### 2.4 Step 3: Configure Xcode signing and entitlements
+#### 2.2.4 Step 3: Configure Xcode signing and entitlements
 
 1. Open `app/MobileCode.xcodeproj` in Xcode.
 2. Select the `MobileCode` target → **Signing & Capabilities**:
@@ -200,12 +231,12 @@ The Xcode build phase `scripts/embed-engine.sh` bundles the kernel `Image` and t
    - Paid accounts can tick *Increased Memory Limit* for the App ID in the Apple Developer Portal; free personal accounts can enable it with [GetMoreRam](https://github.com/hugeBlack/GetMoreRam), or, for basic testing only, temporarily remove the key from `app/MobileCode.entitlements` (VM memory then scales down to the actual limit).
    - **Build with the `Debug` configuration** — Xcode injects `get-task-allow = true` automatically, which JIT requires.
 
-### 2.5 Step 4: Build and install to iPhone / iPad
+#### 2.2.5 Step 4: Build and install to iPhone / iPad
 
-#### Option A: Install directly from Xcode
+##### Option A: Install directly from Xcode
 Connect your iPhone / iPad → select the device as the run destination → press **`⌘B`** to build (or **`⌘R`** to install and run on first connection).
 
-#### Option B: Command-line `xcodebuild` + `devicectl`
+##### Option B: Command-line `xcodebuild` + `devicectl`
 ```bash
 # List connected devices and their identifiers (UDID)
 xcrun devicectl list devices
@@ -226,12 +257,12 @@ xcrun devicectl device install app \
   build/dd/Build/Products/Debug-iphoneos/MobileCode.app
 ```
 
-#### Option C: Sideload (SideStore / AltStore / LiveContainer)
+##### Option C: Sideload (SideStore / AltStore / LiveContainer)
 Package the generated `MobileCode.app` as `Payload/MobileCode.app` → zip it into `MobileCode.ipa`, then sign and install it with SideStore / AltStore or import it into LiveContainer (keep `get-task-allow` enabled so StikDebug can activate JIT).
 
-### 2.6 Step 5 (optional): Build an offline `dsh` bundle
+#### 2.2.6 Step 5 (optional): Build an offline `dsh` bundle
 
-If the device can't conveniently fetch `dsh` from source or the network, prebuild a `linux/arm64` offline bundle on your Mac and import it via AirDrop or the Files app:
+A prebuilt bundle is attached to every [release](https://github.com/lawrence1918/MobileCode/releases/latest). To build it yourself (macOS or Linux, no Docker needed):
 
 ```bash
 ./scripts/build-dsh-bundle.sh

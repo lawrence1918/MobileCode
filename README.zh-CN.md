@@ -6,6 +6,11 @@
 
 # MobileCode
 
+<p align="center">
+  <a href="https://github.com/lawrence1918/MobileCode/releases/latest"><img alt="Release" src="https://img.shields.io/github/v/release/lawrence1918/MobileCode?label=release"></a>
+  <a href="https://github.com/lawrence1918/MobileCode/actions/workflows/release.yml"><img alt="Build" src="https://github.com/lawrence1918/MobileCode/actions/workflows/release.yml/badge.svg"></a>
+</p>
+
 > **面向 iOS / iPadOS 的本地 Debian ARM64 虚拟机 + 原生 SwiftUI 多 Agent 编码工作台**
 >
 > 在 iPhone / iPad 上直接运行官方 **Claude Code、Codex、Antigravity CLI (`agy`)、OpenCode、DSH (`dsh`)** 与完整 Linux ARM64 工具链（Node.js / Git / Python / uv / ripgrep），配合原生控制面、实时权限审批、Git Worktree 隔离、发送队列与息屏后台保活，实现真正可脱离云端主机的移动端 Vibe Coding。
@@ -116,6 +121,8 @@ https://github.com/user-attachments/assets/6c7c6492-de10-4e00-9c94-8b2702e55779
 
 ```text
 mobilecode/
+├── .github/workflows/
+│   └── release.yml             # CI：编译虚拟机、dsh 离线包与 IPA，并发布 Release
 ├── app/
 │   ├── MobileCode.xcodeproj        # iOS / iPadOS 主工程（含 Embed Engine 构建阶段）
 │   ├── MobileCodeApp/              # App 入口与 Assets（含 AppIcon）
@@ -146,7 +153,29 @@ mobilecode/
 
 ## 二、安装方法
 
-### 2.1 环境前置要求
+> **推荐直接使用 [Releases](https://github.com/lawrence1918/MobileCode/releases/latest) 中的预编译文件。** 每个版本都由 [GitHub Actions](.github/workflows/release.yml) 从源码编译，包含已内置虚拟机引擎、可直接侧载的 IPA。只有需要修改 App 时才需要按 2.2 自行编译。
+
+### 2.1 安装预编译版本（推荐）
+
+| Release 文件 | 用途 |
+| --- | --- |
+| `MobileCode-<版本>.ipa` | App 本体，已内置 QEMU 引擎、Linux 内核 `Image` 与 `base-debian-arm64.qcow2`；ad-hoc 签名，含 `get-task-allow` 与 `increased-memory-limit` |
+| `dsh-linux-arm64-<版本>.tar.gz` | 可选的 `dsh` 离线安装包（自带 Node.js） |
+| `Image`、`kernel.config`、`base-debian-arm64.qcow2` | 客体内核与 Debian 基础镜像（IPA 已内置，供参考或自行构建） |
+| `SHA256SUMS.txt` | 校验和 |
+
+1. **下载**：从 [最新 Release](https://github.com/lawrence1918/MobileCode/releases/latest) 下载 `MobileCode-<版本>.ipa`。
+2. **侧载安装**：使用 **SideStore** / **AltStore** 以你自己的 Apple ID 安装，或导入 **LiveContainer**。免费 Apple ID 签名 7 天有效，SideStore / AltStore 会自动续签。
+3. **配置 JIT**（虚拟机全速运行所需）：在设备上安装 **StikDebug** 与 **LocalDevVPN**，并在 StikDebug 中为 MobileCode 启用 UTM（`brk #0x69`）脚本，详见 [3.1](#31-启动-app-并激活-jit)。不开 JIT 也可使用 **仅用 Native API** 模式。
+4. **可选：离线安装 `dsh`**：下载 `dsh-linux-arm64-<版本>.tar.gz` 存入「文件」App，在 MobileCode **设置 → Agent Harness → 导入压缩包** 中导入。
+
+> `increased-memory-limit` 仅在你签名所用的 App ID 已开启该能力时生效（付费开发者账号，或免费账号借助 [GetMoreRam](https://github.com/hugeBlack/GetMoreRam)），否则虚拟机内存会自动下调。
+
+### 2.2 从源码编译（可选）
+
+[Build & Release 工作流](.github/workflows/release.yml) 在 CI 中执行的就是以下步骤（内核与镜像用 `ubuntu-24.04-arm`，IPA 用 `xcode-27`）；推送 `v*` 标签即会自动发布新版本。
+
+#### 2.2.1 环境前置要求
 
 | 项目 | 要求 |
 | --- | --- |
@@ -156,9 +185,11 @@ mobilecode/
 | **自签 / 脱离电脑 JIT（推荐）** | 设备端安装 **StikDebug**（启用 UTM `brk #0x69` 脚本）+ **LocalDevVPN** |
 | **重编 Guest 镜像/内核（可选）** | Docker / OrbStack（`linux/arm64`）+ Go 1.22+ |
 
-### 2.2 第一步：克隆仓库并导入 QEMU 引擎
+#### 2.2.2 第一步：克隆仓库并导入 QEMU 引擎
 
 从 [UTM Releases / Actions](https://github.com/utmapp/UTM) 获取 `sysroot-ios-arm64` 目录后，运行脚本将其中的 QEMU Frameworks 拷贝到 `app/Vendor/QEMU/Frameworks`：
+
+> 捷径：CI 使用的同一份框架已作为 `qemu-ios-frameworks.zip` 发布在构建依赖 Release [`deps-qemu-ios`](https://github.com/lawrence1918/MobileCode/releases/tag/deps-qemu-ios) 中，直接解压到 `app/Vendor/QEMU/` 即可，无需运行脚本。
 
 ```bash
 git clone https://github.com/lawrence1918/MobileCode.git
@@ -168,7 +199,7 @@ cd MobileCode
 ./scripts/vendor-qemu-ios.sh /path/to/sysroot-ios-arm64
 ```
 
-### 2.3 第二步：准备 Linux 内核与 Debian 基础镜像
+#### 2.2.3 第二步：准备 Linux 内核与 Debian 基础镜像
 
 `Xcode` 构建阶段的 `scripts/embed-engine.sh` 会自动从 `dist/` 打包内核 `Image` 与基础镜像 `base-debian-arm64.qcow2`。若 `dist/` 尚未包含这两个文件，可按需构建：
 
@@ -176,16 +207,16 @@ cd MobileCode
 # 1. 交叉编译 Guest PID 1 与审批钩子（输出到 dist/guest-bin/）
 ./scripts/build-guest.sh
 
-# 2. 编译精简 ARM64 Linux 6.12 内核（输出到 dist/kernel/Image）
+# 2. 编译精简 ARM64 Linux 6.12 内核（输出到 dist/Image）
 ./scripts/build-kernel.sh
 
 # 3. 烘焙 Debian Bookworm Slim ARM64 QCOW2 基础镜像（输出到 dist/base-debian-arm64.qcow2，约 162 MB）
 ./guest/image/bake-image.sh
 ```
 
-> 如果已有预构建的 `dist/kernel/Image` 与 `dist/base-debian-arm64.qcow2`，可直接跳过此步。
+> 如果已有预构建的 `dist/Image` 与 `dist/base-debian-arm64.qcow2`，可直接跳过此步。
 
-### 2.4 第三步：配置 Xcode 签名与 Entitlements
+#### 2.2.4 第三步：配置 Xcode 签名与 Entitlements
 
 1. 使用 Xcode 打开 `app/MobileCode.xcodeproj`。
 2. 选中 `MobileCode` Target → **Signing & Capabilities**：
@@ -196,12 +227,12 @@ cd MobileCode
    - 付费开发者账号可在 Apple Developer Portal 为 App ID 勾选 *Increased Memory Limit*；个人免费账号可借助 GetMoreRam 启用，或若仅做基础测试也可在 `app/MobileCode.entitlements` 中暂时移除该键（VM 内存会自动按实际限额下调）。
    - **请使用 `Debug` 配置构建**，Xcode 会自动注入 `get-task-allow = true`（JIT 必需）。
 
-### 2.5 第四步：编译并安装到 iPhone / iPad
+#### 2.2.5 第四步：编译并安装到 iPhone / iPad
 
-#### 方式 A：通过 Xcode 直接安装
+##### 方式 A：通过 Xcode 直接安装
 连接 iPhone / iPad → 顶部目标选择真机 → 按 **`⌘B`** 构建（首次连接可直接 **`⌘R`** 安装并运行）。
 
-#### 方式 B：命令行 `xcodebuild` + `devicectl` 安装
+##### 方式 B：命令行 `xcodebuild` + `devicectl` 安装
 ```bash
 # 查看已连接设备的 Identifier (UDID)
 xcrun devicectl list devices
@@ -222,12 +253,12 @@ xcrun devicectl device install app \
   build/dd/Build/Products/Debug-iphoneos/MobileCode.app
 ```
 
-#### 方式 C：自签侧载安装（SideStore / AltStore / LiveContainer）
+##### 方式 C：自签侧载安装（SideStore / AltStore / LiveContainer）
 可将上述生成的 `MobileCode.app` 打包为 `Payload/MobileCode.app` → 压缩为 `MobileCode.ipa`，通过 SideStore / AltStore 或 LiveContainer 导入签名安装（需保持 `get-task-allow` 开启以配合 StikDebug 激活 JIT）。
 
-### 2.6 第五步（可选）：构建离线 `dsh` 安装包
+#### 2.2.6 第五步（可选）：构建离线 `dsh` 安装包
 
-若设备端网络不便直接从源码/远程拉取 `dsh`，可在 Mac 上预构建一份 `linux/arm64` 离线包并通过隔空投送或「文件」App 导入：
+每个 [Release](https://github.com/lawrence1918/MobileCode/releases/latest) 都附带预编译的离线包。如需自行构建（macOS 或 Linux，无需 Docker）：
 
 ```bash
 ./scripts/build-dsh-bundle.sh

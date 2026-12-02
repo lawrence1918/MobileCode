@@ -1,0 +1,155 @@
+name: Build & Release
+
+# Builds every prebuilt artifact of MobileCode:
+#   - vm:  Linux ARM64 guest kernel (Image) + Debian base image (base-debian-arm64.qcow2)
+#   - dsh: offline DeepSeek Harness bundle (dsh-linux-arm64-<ver>.tar.gz)
+#   - ipa: unsigned (ad-hoc, with entitlements) MobileCode.ipa with the VM engine embedded
+# Pushing a tag `v*` publishes all of them as a GitHub release. Manual runs only upload artifacts.
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      dsh_version:
+        description: "@deepseek-ai/dsh version for the offline bundle"
+        default: "0.2.2-rc.5"
+
+permissions:
+  contents: write
+
+env:
+  DSH_VERSION: ${{ inputs.dsh_version || '0.2.2-rc.5' }}
+  KERNEL_VERSION: "6.12.6"
+  QEMU_DEPS_TAG: deps-qemu-ios
+
+jobs:
+  vm:
+    name: VM (kernel + Debian base image)
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - name: Build guest kernel
+        run: ./scripts/build-kernel.sh
+      - name: Build Debian ARM64 rootfs
+        run: docker buildx build --platform linux/arm64 --load -f guest/image/Dockerfile -t mobilecode-debian-arm64:latest .
+      - name: Pack base-debian-arm64.qcow2
+        run: ./guest/image/pack-image.sh
+      - name: Collect
+        run: |
+          mkdir -p out
+          cp dist/Image dist/base-debian-arm64.qcow2 dist/kernel.config out/
+          ls -lh out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vm
+          path: out/
+          compression-level: 0
+
+  dsh:
+    name: dsh offline bundle
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Build bundle
+        run: ./scripts/build-dsh-bundle.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dsh
+          path: dist/dsh-bundle/*.tar.gz
+          compression-level: 0
+
+  ipa:
+    name: MobileCode.ipa
+    needs: vm
+    runs-on: xcode-27
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Xcode version
+        run: xcodebuild -version && xcrun --sdk iphoneos --show-sdk-version
+      - name: Fetch QEMU iOS frameworks (UTM)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download "$QEMU_DEPS_TAG" -p 'qemu-ios-frameworks.zip*' -D /tmp/qemu
+          (cd /tmp/qemu && shasum -a 256 -c qemu-ios-frameworks.zip.sha256)
+          mkdir -p app/Vendor/QEMU
+          ditto -x -k /tmp/qemu/qemu-ios-frameworks.zip app/Vendor/QEMU
+          ls app/Vendor/QEMU/Frameworks | head -40
+      - name: Fetch VM engine
+        uses: actions/download-artifact@v4
+        with:
+          name: vm
+          path: dist
+      - name: Build (Release, unsigned)
+        run: |
+          set -o pipefail
+          xcodebuild \
+            -project app/MobileCode.xcodeproj \
+            -scheme MobileCode \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build/dd \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            build | tee build/xcodebuild.log | grep -E "error:|warning: .*missing|BUILD (SUCCEEDED|FAILED)|^\*\*" || true
+          grep -q "BUILD SUCCEEDED" build/xcodebuild.log
+      - name: Ad-hoc sign and package IPA
+        run: |
+          APP=build/dd/Build/Products/Release-iphoneos/MobileCode.app
+          ls -lh "$APP/Image" "$APP/base-debian-arm64.qcow2"
+          cat > /tmp/ent.plist <<'PLIST'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>get-task-allow</key><true/>
+            <key>com.apple.developer.kernel.increased-memory-limit</key><true/>
+          </dict>
+          </plist>
+          PLIST
+          for fw in "$APP"/Frameworks/*.framework; do codesign --force --sign - --timestamp=none "$fw"; done
+          codesign --force --sign - --timestamp=none --entitlements /tmp/ent.plist "$APP"
+          codesign -d --entitlements - "$APP" | head -20
+          VERSION="${GITHUB_REF_NAME#v}"; [[ "$GITHUB_REF_TYPE" == tag ]] || VERSION="$(git rev-parse --short HEAD)"
+          mkdir -p out/Payload && cp -R "$APP" out/Payload/
+          (cd out && zip -qry -X "MobileCode-${VERSION}.ipa" Payload && rm -rf Payload)
+          ls -lh out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ipa
+          path: out/*.ipa
+          compression-level: 0
+
+  release:
+    name: Publish release
+    if: github.ref_type == 'tag'
+    needs: [vm, dsh, ipa]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: assets
+          merge-multiple: true
+      - name: Checksums
+        run: |
+          cd assets
+          sha256sum * | tee SHA256SUMS.txt
+          ls -lh
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          NOTES=.github/release-notes.md
+          sed -i "s/@VERSION@/${GITHUB_REF_NAME#v}/g; s/@DSH_VERSION@/${DSH_VERSION}/g; s/@KERNEL_VERSION@/${KERNEL_VERSION}/g" "$NOTES"
+          gh release create "$GITHUB_REF_NAME" assets/* \
+            --title "MobileCode ${GITHUB_REF_NAME}" \
+            --notes-file "$NOTES" \
+            --latest
