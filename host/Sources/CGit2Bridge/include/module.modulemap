@@ -1,0 +1,4 @@
+module CGit2Bridge {
+    header "git2_bridge.h"
+    export *
+}

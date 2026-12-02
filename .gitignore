@@ -1,0 +1,10 @@
+.DS_Store
+dist/
+.build/
+.swiftpm/
+xcuserdata/
+*.xcuserstate
+build/
+DerivedData/
+app/Vendor/
+.claude-tmp/

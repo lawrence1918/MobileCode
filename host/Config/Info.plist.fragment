@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <!-- Expose Documents/Workspaces directly in the iOS Files app (zero-copy with Virtio-9P) -->
+    <key>UIFileSharingEnabled</key>
+    <true/>
+    <key>LSSupportsOpeningDocumentsInPlace</key>
+    <true/>
+
+    <!-- Dual-insurance background execution modes: silent PCM audio + 3km cell-tower location -->
+    <key>UIBackgroundModes</key>
+    <array>
+        <string>audio</string>
+        <string>location</string>
+    </array>
+
+    <!-- Allow deep-link handshake with StikDebug for iOS 26+ TXM JIT activation -->
+    <key>LSApplicationQueriesSchemes</key>
+    <array>
+        <string>stikdebug</string>
+    </array>
+
+    <key>CFBundleURLTypes</key>
+    <array>
+        <dict>
+            <key>CFBundleURLName</key>
+            <string>com.mobilecode.app</string>
+            <key>CFBundleURLSchemes</key>
+            <array>
+                <string>mobilecode</string>
+            </array>
+        </dict>
+    </array>
+
+    <key>NSLocationWhenInUseUsageDescription</key>
+    <string>MobileCode uses low-power cell-tower location updates as a fallback keep-alive channel so local AI coding tasks continue running in the background if audio playback is interrupted.</string>
+    <key>NSLocationAlwaysAndWhenInUseUsageDescription</key>
+    <string>MobileCode uses 3km-accuracy background location solely to prevent iOS from suspending your local Linux sandbox during long builds or agent runs.</string>
+</dict>
+</plist>

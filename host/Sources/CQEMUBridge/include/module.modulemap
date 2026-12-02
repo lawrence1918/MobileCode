@@ -1,0 +1,6 @@
+module CQEMUBridge {
+    header "qemu_bridge.h"
+    header "jit_bridge.h"
+    header "qcow2_overlay.h"
+    export *
+}

@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <!-- Required for self-signed / SideStore / LiveContainer JIT activation via CS_DEBUGGED -->
+    <key>get-task-allow</key>
+    <true/>
+
+    <!-- Raises foreground & background Jetsam memory kill ceiling on iOS -->
+    <key>com.apple.developer.kernel.increased-memory-limit</key>
+    <true/>
+
+    <!-- Optional: enable extended virtual addressing for QEMU TCG code cache on 64-bit iOS -->
+    <key>com.apple.developer.kernel.extended-virtual-addressing</key>
+    <true/>
+</dict>
+</plist>
