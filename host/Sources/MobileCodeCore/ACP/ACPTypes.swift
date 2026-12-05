@@ -607,31 +607,70 @@ public enum ACPWireParser {
         fallbackStatus: ACPToolCallStatus
     ) -> ACPToolCallState {
         let kind = upd["kind"]?.stringValue ?? "other"
-        let title = upd["title"]?.stringValue ?? kind
+        let rawTitle = upd["title"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
         let status = normalizeStatus(upd["status"]?.stringValue) ?? fallbackStatus
-        let command = extractCommand(rawInput: upd["rawInput"], title: title, kind: kind)
+        var command = extractCommand(rawInput: upd["rawInput"], title: rawTitle, kind: kind)
         let paths = extractLocations(upd)
 
+        let title: String
+        var titleDetailFallback: String? = nil
+        if let rawTitle, !rawTitle.isEmpty {
+            let hasNewline = rawTitle.contains("\n") || rawTitle.contains("\r")
+            let matchesCommand = command.map { rawTitle == $0 } ?? false
+            let isTooLong = rawTitle.count > 48
+            let isShellText = looksLikeShellCommand(rawTitle)
+            let looksLikeRawShell = (kind == "execute") && (
+                hasNewline || matchesCommand || rawTitle.count > 28 || isShellText
+            )
+            if hasNewline || matchesCommand || isTooLong || looksLikeRawShell || (kind == "other" && isShellText && rawTitle.contains(" ")) {
+                if kind != "other" {
+                    title = displayLabel(forKind: kind)
+                } else if command != nil || isShellText {
+                    title = "Shell"
+                } else {
+                    title = "Tool"
+                }
+                if command == nil && (kind == "execute" || title == "Shell") {
+                    command = rawTitle
+                } else {
+                    titleDetailFallback = rawTitle
+                }
+            } else {
+                title = rawTitle
+            }
+        } else {
+            title = kind == "other" ? "other" : displayLabel(forKind: kind)
+        }
+
         var detailParts: [String] = []
+        func appendDetail(_ text: String) {
+            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return }
+            if detailParts.contains(trimmed) { return }
+            detailParts.append(trimmed)
+        }
+
         if let command, !command.isEmpty {
-            detailParts.append(command)
+            appendDetail(command)
+        } else if let titleDetailFallback, !titleDetailFallback.isEmpty {
+            appendDetail(titleDetailFallback)
         } else if let firstPath = paths.first {
-            detailParts.append(firstPath)
+            appendDetail(firstPath)
         }
         if let contentArr = upd["content"]?.arrayValue {
             for item in contentArr {
                 if item["type"]?.stringValue == "content", let t = extractContentText(item["content"]), !t.isEmpty {
-                    detailParts.append(String(t.prefix(600)))
+                    appendDetail(String(t.prefix(600)))
                 } else if item["type"]?.stringValue == "diff", let p = item["path"]?.stringValue {
-                    detailParts.append("diff \(p)")
+                    appendDetail("diff \(p)")
                 }
             }
         }
         if let rawOut = upd["rawOutput"] {
             if let s = rawOut.stringValue, !s.isEmpty {
-                detailParts.append(String(s.prefix(600)))
+                appendDetail(String(s.prefix(600)))
             } else if let combined = rawOut["combinedOutput"]?.stringValue ?? rawOut["combined_output"]?.stringValue ?? rawOut["stdout"]?.stringValue, !combined.isEmpty {
-                detailParts.append(String(combined.prefix(600)))
+                appendDetail(String(combined.prefix(600)))
             }
         }
         let detail = detailParts.joined(separator: "\n")
@@ -644,6 +683,34 @@ public enum ACPWireParser {
             command: command,
             filePaths: paths
         )
+    }
+
+    private static func displayLabel(forKind kind: String) -> String {
+        switch kind.lowercased() {
+        case "execute": return "Shell"
+        case "read": return "Read"
+        case "edit": return "Edit"
+        case "delete": return "Delete"
+        case "move": return "Move"
+        case "search": return "Search"
+        case "fetch": return "Fetch"
+        case "think": return "Think"
+        default: return "Tool"
+        }
+    }
+
+    private static func looksLikeShellCommand(_ text: String) -> Bool {
+        if text.contains("&&") || text.contains("||") || text.contains(" | ") || text.contains(">/") || text.contains("2>&1") || text.contains("$(") || text.contains("; ") {
+            return true
+        }
+        let firstLine = text.split(whereSeparator: \.isNewline).first.map(String.init) ?? text
+        let trimmed = firstLine.trimmingCharacters(in: .whitespaces).lowercased()
+        let prefixes = [
+            "echo ", "stat ", "ls ", "cat ", "cd ", "git ", "python", "node ", "npm ", "pnpm ",
+            "bash ", "sh ", "zsh ", "grep ", "rg ", "find ", "curl ", "wget ", "rm ", "cp ",
+            "mv ", "mkdir ", "touch ", "chmod ", "env ", "export ", "set ", "swift ", "xcodebuild "
+        ]
+        return prefixes.contains { trimmed.hasPrefix($0) }
     }
 
     private static func normalizeStatus(_ raw: String?) -> ACPToolCallStatus? {

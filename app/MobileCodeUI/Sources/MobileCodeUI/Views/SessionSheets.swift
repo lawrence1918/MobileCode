@@ -73,6 +73,7 @@ struct NewSessionSheet: View {
     @State private var creating = false
     @State private var createError: String?
     @State private var budget: MemoryBudgetAssessment?
+    @State private var didInit = false
     @State private var newRepoName = ""
     @State private var creatingRepo = false
     @State private var userPickedProvider = false
@@ -195,10 +196,13 @@ struct NewSessionSheet: View {
             }
             .task {
                 model.refreshRepositories()
-                repo = repo ?? model.repositories.first
-                provider = defaultProvider()
-                modelID = ""
-                runtimeMode = model.defaultRuntimeMode
+                if !didInit {
+                    didInit = true
+                    repo = repo ?? model.repositories.first
+                    provider = defaultProvider()
+                    modelID = ""
+                    runtimeMode = model.defaultRuntimeMode
+                }
                 budget = await model.assessBudget(limit: model.maxActiveHarnesses)
             }
             .onChange(of: model.harnessStatus) { _, _ in
@@ -345,6 +349,7 @@ struct HandoffSheet: View {
     @State private var modelID = ""
     @State private var note = ""
     @State private var working = false
+    @State private var didInit = false
 
     var body: some View {
         let session = model.sessions.first { $0.id == sessionID }
@@ -399,6 +404,8 @@ struct HandoffSheet: View {
                 }
             }
             .onAppear {
+                guard !didInit else { return }
+                didInit = true
                 if let s = session, target == s.activeProvider {
                     target = AgentProviderKind.allCases.first { $0 != s.activeProvider } ?? .claudeCode
                 }
@@ -455,8 +462,9 @@ struct RuntimeModeSection: View {
     }
 }
 
-/// Model text field with suggestions + reasoning-effort picker. Empty strings mean "CLI default".
+/// Model text field with searchable full-list picker + reasoning-effort picker. Empty strings mean "CLI default".
 struct ModelEffortSection: View {
+    @Environment(AppModel.self) private var model
     @Environment(\.theme) private var theme
     let provider: AgentProviderKind
     @Binding var modelID: String
@@ -465,13 +473,36 @@ struct ModelEffortSection: View {
     var extraEfforts: [ACPSelectChoice] = []
     var showsEffort = true
 
+    private var relayChoices: [ACPSelectChoice] {
+        model.relayModels(for: provider)
+    }
+
+    private var isRelayActive: Bool {
+        model.harness(provider).isRelayActive
+    }
+
     private var allSuggestions: [ACPSelectChoice] {
-        var list = extraModels
-        let seenValues = Set(list.map(\.value))
-        let seenNames = Set(list.map(\.name))
-        for s in provider.suggestedModels where !seenValues.contains(s) && !seenNames.contains(s) {
-            list.append(ACPSelectChoice(value: s, name: s))
+        Self.mergedModels(provider: provider, extraModels: extraModels, relayChoices: relayChoices)
+    }
+
+    static func mergedModels(
+        provider: AgentProviderKind,
+        extraModels: [ACPSelectChoice],
+        relayChoices: [ACPSelectChoice]
+    ) -> [ACPSelectChoice] {
+        var list: [ACPSelectChoice] = []
+        var seenValues = Set<String>()
+        var seenNames = Set<String>()
+        func append(_ choice: ACPSelectChoice) {
+            if !seenValues.contains(choice.value) && !seenNames.contains(choice.name) {
+                seenValues.insert(choice.value)
+                seenNames.insert(choice.name)
+                list.append(choice)
+            }
         }
+        for m in extraModels { append(m) }
+        for m in relayChoices { append(m) }
+        for s in provider.suggestedModels { append(ACPSelectChoice(value: s, name: s)) }
         return list
     }
 
@@ -483,17 +514,32 @@ struct ModelEffortSection: View {
     }
 
     var body: some View {
-        if provider.supportsModelFlag || !extraModels.isEmpty || (showsEffort && !allEfforts.isEmpty) {
+        if provider.supportsModelFlag || !extraModels.isEmpty || !relayChoices.isEmpty || (showsEffort && !allEfforts.isEmpty) {
             Section {
-                if provider.supportsModelFlag || !extraModels.isEmpty {
-                    HStack {
-                        TextField(theme.tr("模型（留空 = Agent 默认）", "Model (blank = agent default)"), text: $modelID)
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled()
-                        Menu {
-                            Button(theme.tr("默认", "Default")) { modelID = "" }
-                            ForEach(allSuggestions) { m in Button(m.name) { modelID = m.value } }
-                        } label: { Image(systemName: "chevron.up.chevron.down") }
+                if provider.supportsModelFlag || !extraModels.isEmpty || !relayChoices.isEmpty {
+                    TextField(theme.tr("模型（留空 = Agent 默认）", "Model (blank = agent default)"), text: $modelID)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .themedRow(theme)
+
+                    NavigationLink {
+                        SearchableModelPickerView(
+                            provider: provider,
+                            extraModels: extraModels,
+                            selectedValue: $modelID
+                        )
+                    } label: {
+                        HStack {
+                            Image(systemName: "magnifyingglass")
+                                .foregroundStyle(theme.primary)
+                            Text(isRelayActive && !relayChoices.isEmpty
+                                 ? theme.tr("选择中转站模型", "Select Relay Model")
+                                 : theme.tr("从模型列表选择", "Browse Models"))
+                            Spacer()
+                            Text(theme.tr("共 \(allSuggestions.count) 个", "\(allSuggestions.count)"))
+                                .font(theme.mono(0.78))
+                                .foregroundStyle(theme.muted)
+                        }
                     }
                     .themedRow(theme)
                 }
@@ -509,6 +555,123 @@ struct ModelEffortSection: View {
             } footer: {
                 Text(provider.modelFooter)
             }
+            .task(id: provider) {
+                // Auto-fetch relay models once if relay is active and model list hasn't been populated yet.
+                if isRelayActive && relayChoices.isEmpty && !model.isDemo {
+                    _ = await model.refreshHarnessRelayModels(provider, silent: true)
+                }
+            }
+        }
+    }
+}
+
+/// Full searchable model picker pushed inside the existing `NavigationStack` (immune to Form/Sheet dismissal bugs).
+struct SearchableModelPickerView: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.theme) private var theme
+    @Environment(\.dismiss) private var dismiss
+
+    let provider: AgentProviderKind
+    var extraModels: [ACPSelectChoice] = []
+    @Binding var selectedValue: String
+    /// When true (used in Harness Relay config), keeps raw model IDs without `mobilecode-relay/` prefix.
+    var preferRawIDs: Bool = false
+
+    @State private var query = ""
+    @State private var refreshing = false
+
+    private var isRelayActive: Bool {
+        model.harness(provider).isRelayActive
+    }
+
+    private var allModels: [ACPSelectChoice] {
+        let relayChoices: [ACPSelectChoice]
+        if preferRawIDs {
+            let raw = model.harness(provider).relay?.discoveredModels ?? []
+            relayChoices = raw.map { ACPSelectChoice(value: $0, name: $0) }
+        } else {
+            relayChoices = model.relayModels(for: provider)
+        }
+        return ModelEffortSection.mergedModels(
+            provider: provider,
+            extraModels: extraModels,
+            relayChoices: relayChoices
+        )
+    }
+
+    private var filtered: [ACPSelectChoice] {
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !q.isEmpty else { return allModels }
+        return allModels.filter {
+            $0.name.lowercased().contains(q) || $0.value.lowercased().contains(q)
+        }
+    }
+
+    var body: some View {
+        List {
+            if query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                Button {
+                    selectedValue = ""
+                    dismiss()
+                } label: {
+                    HStack {
+                        Text(theme.tr("默认（由 Agent 决定）", "Default (Agent chooses)"))
+                            .font(theme.mono(0.88))
+                            .foregroundStyle(theme.text)
+                        Spacer()
+                        if selectedValue.isEmpty {
+                            Image(systemName: "checkmark").foregroundStyle(theme.primary)
+                        }
+                    }
+                }
+                .themedRow(theme)
+            }
+
+            ForEach(filtered) { item in
+                Button {
+                    selectedValue = item.value
+                    dismiss()
+                } label: {
+                    HStack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(item.name)
+                                .font(theme.mono(0.86))
+                                .foregroundStyle(theme.text)
+                            if item.value != item.name {
+                                Text(item.value)
+                                    .font(theme.mono(0.7))
+                                    .foregroundStyle(theme.muted)
+                            }
+                        }
+                        Spacer()
+                        if selectedValue == item.value {
+                            Image(systemName: "checkmark").foregroundStyle(theme.primary)
+                        }
+                    }
+                }
+                .themedRow(theme)
+            }
+        }
+        .themedForm(theme)
+        .searchable(text: $query, prompt: theme.tr("搜索模型 ID…", "Search model IDs…"))
+        .navigationTitle(theme.tr("选择模型（\(allModels.count)）", "Models (\(allModels.count))"))
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            if isRelayActive {
+                ToolbarItem(placement: .primaryAction) {
+                    Button {
+                        refreshing = true
+                        Task {
+                            _ = await model.refreshHarnessRelayModels(provider)
+                            refreshing = false
+                        }
+                    } label: {
+                        if refreshing { ProgressView().controlSize(.small) }
+                        else { Image(systemName: "arrow.clockwise") }
+                    }
+                    .disabled(refreshing || model.isDemo)
+                }
+            }
         }
     }
 }
@@ -523,6 +686,7 @@ struct SessionModelSheet: View {
     @State private var effort = ""
     @State private var runtimeMode: AgentRuntimeMode = .approvalRequired
     @State private var working = false
+    @State private var didInit = false
 
     var body: some View {
         let session = model.sessions.first { $0.id == sessionID }
@@ -582,6 +746,8 @@ struct SessionModelSheet: View {
                 }
             }
             .onAppear {
+                guard !didInit else { return }
+                didInit = true
                 modelID = session?.activeModelID ?? ""
                 effort = session?.reasoningEffort ?? ""
                 runtimeMode = model.effectiveRuntimeMode(for: session)

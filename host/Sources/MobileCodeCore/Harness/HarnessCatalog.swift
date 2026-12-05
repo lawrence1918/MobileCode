@@ -491,7 +491,7 @@ public enum HarnessCatalog {
         """,
         authStatusScript: """
         if [ -n "$DEEPSEEK_API_KEY" ]; then echo "API Key（钥匙串）"; exit 0; fi
-        grep -qs DEEPSEEK_API_KEY "$HOME/.dsh/.credentials.yaml" && { echo "API Key（~/.dsh）"; exit 0; }
+        grep -qs -E 'DEEPSEEK_API_KEY|MOBILECODE_DSH_RELAY' "$HOME/.dsh/.credentials.yaml" && { echo "API Key（~/.dsh）"; exit 0; }
         echo "未配置 API Key"; exit 1
         """,
         logoutScript: nil,

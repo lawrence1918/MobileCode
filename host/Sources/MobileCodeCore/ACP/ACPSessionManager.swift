@@ -191,19 +191,26 @@ public actor ACPSessionManager {
 
     // MARK: - Provider Launch Specs (referencing t3code)
 
+    /// Internal launch-environment marker set by `HarnessManager` when Relay/Gateway mode is active
+    /// for a harness (stripped before spawning the child process so CLI env stays clean).
+    public static let relayActiveEnvKey = "MC_INTERNAL_RELAY_ACTIVE"
+
     public static func makeLaunchConfig(
         for session: AgentSession,
         extraArgs: [String] = [],
         env: [String: String] = [:]
     ) -> ACPLaunchConfig {
         var fullEnv = env
+        let isRelayActive = fullEnv.removeValue(forKey: Self.relayActiveEnvKey) == "1"
         fullEnv["HOME"] = fullEnv["HOME"] ?? "/root"
         fullEnv["PATH"] = fullEnv["PATH"] ?? "/root/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
         fullEnv["MOBILECODE_SESSION_ID"] = session.id
 
         switch session.activeProvider {
         case .antigravity:
-            // Mirrors t3code/apps/server/src/provider/antigravityAuthSupport.ts & AntigravityAcpSupport.ts
+            // Mirrors t3code/apps/server/src/provider/antigravityAuthSupport.ts & AntigravityAcpSupport.ts.
+            // When Enterprise Gateway relay is configured in ~/.gemini/config/config.json, do NOT force
+            // eager `oauth-personal` Google login.
             fullEnv["AGY_ACP_FORCE_FILE_STORAGE"] = "1"
             fullEnv["AGY_CLI_DISABLE_AUTO_UPDATE"] = "true"
             fullEnv["SSH_CONNECTION"] = fullEnv["SSH_CONNECTION"] ?? "127.0.0.1 0 127.0.0.1 0"
@@ -218,8 +225,8 @@ public actor ACPSessionManager {
                 env: fullEnv,
                 initialModelID: session.activeModelID,
                 initialReasoningEffort: session.reasoningEffort,
-                authenticateEagerly: true,
-                authMethodID: "oauth-personal"
+                authenticateEagerly: !isRelayActive,
+                authMethodID: isRelayActive ? nil : "oauth-personal"
             )
 
         case .openCode:

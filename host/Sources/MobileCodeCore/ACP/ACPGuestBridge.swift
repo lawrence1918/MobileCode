@@ -801,14 +801,85 @@ function attachClaudeACPShim(socket, openMsg, exePath, extraArgs, childEnv) {
 
 // MARK: - Mode 3: Codex app-server -> ACP adapter (when codex-acp is not installed)
 
+function parseCodexExtraArgs(extraArgs) {
+  const globalArgs = [];
+  let selectedModel = null;
+  let selectedEffort = null;
+  for (let i = 0; i < extraArgs.length; i++) {
+    const a = extraArgs[i];
+    if ((a === '-m' || a === '--model') && i + 1 < extraArgs.length) {
+      selectedModel = String(extraArgs[++i] || '').trim() || null;
+      if (selectedModel) {
+        globalArgs.push('-c', `model=${JSON.stringify(selectedModel)}`);
+      }
+    } else if (a.startsWith('--model=')) {
+      selectedModel = a.slice('--model='.length).trim() || null;
+      if (selectedModel) {
+        globalArgs.push('-c', `model=${JSON.stringify(selectedModel)}`);
+      }
+    } else if ((a === '-c' || a === '--config') && i + 1 < extraArgs.length) {
+      const kv = String(extraArgs[++i] || '');
+      globalArgs.push('-c', kv);
+      const effMatch = kv.match(/^model_reasoning_effort\s*=\s*"?([^"\s]+)"?$/);
+      if (effMatch) selectedEffort = effMatch[1];
+      const modMatch = kv.match(/^model\s*=\s*"?([^"\s]+)"?$/);
+      if (modMatch && !selectedModel) selectedModel = modMatch[1];
+    } else if (a.startsWith('--config=')) {
+      const kv = a.slice('--config='.length);
+      globalArgs.push('-c', kv);
+    }
+  }
+  return { globalArgs, selectedModel, selectedEffort };
+}
+
 function attachCodexACPShim(socket, openMsg, exePath, extraArgs, childEnv) {
   let stderrTail = '';
-  const child = spawn(exePath, ['app-server', ...extraArgs], {
+  const parsedArgs = parseCodexExtraArgs(extraArgs);
+  let selectedModel = parsedArgs.selectedModel;
+  let selectedEffort = parsedArgs.selectedEffort;
+  let advertisedModels = [];
+
+  // Global `-c key=value` overrides MUST precede `app-server` (`codex app-server` rejects `-m`).
+  const child = spawn(exePath, [...parsedArgs.globalArgs, 'app-server'], {
     cwd: openMsg.cwd || '/workspace',
     env: childEnv,
     stdio: ['pipe', 'pipe', 'pipe'],
     detached: true,
   });
+
+  function buildCodexConfigOptions() {
+    const effortOptions = ['minimal', 'low', 'medium', 'high', 'xhigh'].map((v) => ({ value: v, name: v }));
+    const modelOptions = [];
+    const seen = new Set();
+    if (selectedModel && !seen.has(selectedModel)) {
+      seen.add(selectedModel);
+      modelOptions.push({ value: selectedModel, name: selectedModel });
+    }
+    for (const m of advertisedModels) {
+      if (m && m.value && !seen.has(m.value)) {
+        seen.add(m.value);
+        modelOptions.push(m);
+      }
+    }
+    return [
+      {
+        id: 'model',
+        name: 'Model',
+        category: 'model',
+        type: 'select',
+        currentValue: selectedModel || (modelOptions[0]?.value ?? ''),
+        options: modelOptions,
+      },
+      {
+        id: 'reasoning_effort',
+        name: 'Reasoning Effort',
+        category: 'reasoning_effort',
+        type: 'select',
+        currentValue: selectedEffort || '',
+        options: effortOptions,
+      },
+    ];
+  }
 
   let opened = false;
   let threadId = null;
@@ -1005,14 +1076,57 @@ function attachCodexACPShim(socket, openMsg, exePath, extraArgs, childEnv) {
         } else if (msg.method === 'authenticate') {
           writeJSON(socket, { jsonrpc: '2.0', id: msg.id, result: {} });
         } else if (msg.method === 'session/new') {
-          const r = await callCodex('thread/start', { cwd: msg.params?.cwd || openMsg.cwd || '/workspace' });
+          const startParams = { cwd: msg.params?.cwd || openMsg.cwd || '/workspace' };
+          if (selectedModel) startParams.model = selectedModel;
+          const r = await callCodex('thread/start', startParams);
           threadId = r?.thread?.id || r?.threadId || openMsg.session_id;
-          writeJSON(socket, { jsonrpc: '2.0', id: msg.id, result: { sessionId: threadId } });
+          if (!selectedModel && typeof r?.model === 'string' && r.model) {
+            selectedModel = r.model;
+          }
+          try {
+            const ml = await callCodex('model/list', {});
+            const rawList = Array.isArray(ml?.data) ? ml.data : (Array.isArray(ml?.models) ? ml.models : []);
+            advertisedModels = rawList
+              .map((it) => {
+                const id = typeof it === 'string' ? it : (it?.model || it?.id || it?.slug || '');
+                const name = typeof it === 'string' ? it : (it?.displayName || it?.display_name || id);
+                return id ? { value: String(id), name: String(name || id) } : null;
+              })
+              .filter(Boolean);
+          } catch {}
+          writeJSON(socket, {
+            jsonrpc: '2.0',
+            id: msg.id,
+            result: {
+              sessionId: threadId,
+              configOptions: buildCodexConfigOptions(),
+              models: advertisedModels.length > 0 ? {
+                currentModelId: selectedModel || advertisedModels[0].value,
+                availableModels: advertisedModels.map((m) => ({ modelId: m.value, name: m.name })),
+              } : undefined,
+            },
+          });
+        } else if (msg.method === 'session/set_config_option') {
+          const cid = msg.params?.configId;
+          const val = typeof msg.params?.value === 'string' ? msg.params.value.trim() : '';
+          if (cid === 'model') {
+            selectedModel = val || null;
+          } else if (cid === 'reasoning_effort') {
+            selectedEffort = val || null;
+          }
+          writeJSON(socket, { jsonrpc: '2.0', id: msg.id, result: { configOptions: buildCodexConfigOptions() } });
+        } else if (msg.method === 'session/set_model') {
+          const val = typeof msg.params?.modelId === 'string' ? msg.params.modelId.trim() : '';
+          selectedModel = val || null;
+          writeJSON(socket, { jsonrpc: '2.0', id: msg.id, result: { configOptions: buildCodexConfigOptions() } });
         } else if (msg.method === 'session/prompt') {
           const blocks = Array.isArray(msg.params?.prompt) ? msg.params.prompt : [];
           const text = blocks.map((b) => (b && b.type === 'text' ? b.text : '')).filter(Boolean).join('\n');
           pendingPromptReqId = msg.id;
-          const r = await callCodex('turn/start', { threadId, input: [{ type: 'text', text }] });
+          const turnParams = { threadId, input: [{ type: 'text', text }] };
+          if (selectedModel) turnParams.model = selectedModel;
+          if (selectedEffort) turnParams.effort = selectedEffort;
+          const r = await callCodex('turn/start', turnParams);
           activeTurnId = r?.turn?.id || r?.turnId || null;
         } else if (msg.method === 'session/cancel') {
           if (threadId && activeTurnId) {

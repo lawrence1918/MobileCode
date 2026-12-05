@@ -82,7 +82,7 @@ struct SettingsView: View {
                 Section {
                     NavigationLink { HarnessListView() } label: {
                         HStack {
-                            Text(theme.tr("安装与登录", "Install & Sign In"))
+                            Text(theme.tr("安装、登录与中转", "Install, Sign In & Relay"))
                             Spacer()
                             let installed = HarnessCatalog.all.filter { model.harness($0.kind).install.isInstalled }.count
                             Text(theme.tr("\(installed)/\(HarnessCatalog.all.count) 已安装", "\(installed)/\(HarnessCatalog.all.count) installed"))

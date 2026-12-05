@@ -729,6 +729,50 @@ final class ACPClientTests: XCTestCase {
         XCTAssertEqual(archiveAfterClose?.sessions.count, 0)
     }
 
+    func testAntigravityMultilineShellToolCallNormalizesTitleAndPreservesDetail() {
+        let script = """
+        echo "=== stat /workspace ==="
+        stat /workspace
+        ls -la /workspace | head -n 20
+        """
+        let params: JSONValue = .object([
+            "sessionId": .string("sess-agy"),
+            "update": .object([
+                "sessionUpdate": .string("tool_call"),
+                "toolCallId": .string("tc-agy-1"),
+                "title": .string(script),
+                "kind": .string("execute"),
+                "status": .string("in_progress"),
+                "rawInput": .object(["CommandLine": .string(script)]),
+            ]),
+        ])
+        guard case .toolCall(let state) = ACPWireParser.parseSessionUpdate(params) else {
+            return XCTFail("Expected .toolCall update")
+        }
+        XCTAssertEqual(state.title, "Shell")
+        XCTAssertEqual(state.command, script)
+        XCTAssertEqual(state.detail, script)
+
+        // Even when `kind` is "other" and rawInput is omitted, multi-line shell script titles normalize cleanly.
+        let otherParams: JSONValue = .object([
+            "sessionId": .string("sess-agy"),
+            "update": .object([
+                "sessionUpdate": .string("tool_call"),
+                "toolCallId": .string("tc-agy-2"),
+                "title": .string("stat /workspace/Test >/dev/null 2>&1 && echo \"ok\"\nstat /workspace/test || echo \"nope\""),
+                "kind": .string("other"),
+                "status": .string("completed"),
+                "rawOutput": .string("ok"),
+            ]),
+        ])
+        guard case .toolCall(let state2) = ACPWireParser.parseSessionUpdate(otherParams) else {
+            return XCTFail("Expected second .toolCall update")
+        }
+        XCTAssertEqual(state2.title, "Shell")
+        XCTAssertTrue(state2.detail.contains("stat /workspace/Test"))
+        XCTAssertTrue(state2.detail.contains("ok"))
+    }
+
     private func findNodeBinary() -> String? {
         for candidate in ["/opt/homebrew/bin/node", "/usr/local/bin/node", "/usr/bin/node"] {
             if FileManager.default.isExecutableFile(atPath: candidate) { return candidate }

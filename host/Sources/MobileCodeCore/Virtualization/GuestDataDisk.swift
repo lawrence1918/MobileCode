@@ -120,7 +120,7 @@ public enum GuestDataDisk {
     mkdir -p /data/root
 
     # Offload CLIs, credentials, configs, and caches from vda onto journaled /data (/dev/vdb).
-    for d in .local .claude .codex .config .antigravity .dsh .cargo go .cache .npm; do
+    for d in .local .claude .codex .config .gemini .antigravity .dsh .cargo go .cache .npm; do
       src="/root/$d"
       dst="/data/root/$d"
       marker="/data/.migrated-$d"

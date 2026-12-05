@@ -31,6 +31,12 @@ public struct HarnessStatus: Equatable, Sendable {
     public var install: Install = .unknown
     public var auth: Auth = .unknown
     public var hasStoredAPIKey = false
+    public var relay: HarnessRelayConfig?
+    public var hasStoredRelayKey = false
+
+    public var isRelayActive: Bool {
+        relay?.enabled == true && hasStoredRelayKey
+    }
 
     public init() {}
 }
@@ -97,6 +103,8 @@ public actor HarnessManager {
 
     private let bus: GuestBusProtocol
     private let credentials: HarnessCredentialStore
+    private let relays: HarnessRelayStore
+    private let prober: HarnessRelayProbing
     private let pollInterval: Duration
 
     private var statuses: [AgentProviderKind: HarnessStatus] = [:]
@@ -111,15 +119,21 @@ public actor HarnessManager {
 
     public init(bus: GuestBusProtocol,
                 credentials: HarnessCredentialStore = KeychainHarnessCredentialStore(),
+                relays: HarnessRelayStore = UserDefaultsHarnessRelayStore(),
+                prober: HarnessRelayProbing = URLSessionRelayProber(),
                 pollInterval: Duration = .seconds(4),
                 postLoginGraceScale: Double = 1) {
         self.bus = bus
         self.credentials = credentials
+        self.relays = relays
+        self.prober = prober
         self.pollInterval = pollInterval
         self.postLoginGraceScale = postLoginGraceScale
         for spec in HarnessCatalog.all {
             var s = HarnessStatus()
             s.hasStoredAPIKey = credentials.apiKey(for: spec.kind) != nil
+            s.relay = relays.relayConfig(for: spec.kind)
+            s.hasStoredRelayKey = credentials.relayAPIKey(for: spec.kind) != nil
             statuses[spec.kind] = s
         }
     }
@@ -140,7 +154,12 @@ public actor HarnessManager {
     public func currentLogin() -> HarnessLogin? { login }
 
     /// Environment merged into a harness launch (API keys the user stored for env injection).
+    /// When Relay mode is active, the CLI reads everything from its native config file instead of
+    /// official API-key env vars.
     public func launchEnvironment(for kind: AgentProviderKind) -> [String: String] {
+        if statuses[kind]?.isRelayActive == true {
+            return kind == .antigravity ? [ACPSessionManager.relayActiveEnvKey: "1"] : [:]
+        }
         guard let api = HarnessCatalog.spec(for: kind)?.apiKey, api.injectIntoEnvironment,
               let key = credentials.apiKey(for: kind) else { return [:] }
         return [api.envVar: key]
@@ -194,7 +213,11 @@ public actor HarnessManager {
             } else {
                 update(spec.kind) {
                     $0.install = .notInstalled
-                    $0.auth = $0.hasStoredAPIKey ? .loggedIn("API Key（钥匙串）") : .loggedOut("未安装")
+                    if $0.isRelayActive, let cfg = $0.relay {
+                        $0.auth = .loggedIn(Self.relayAuthSummary(for: spec.kind, config: cfg))
+                    } else {
+                        $0.auth = $0.hasStoredAPIKey ? .loggedIn("API Key（钥匙串）") : .loggedOut("未安装")
+                    }
                 }
             }
         }
@@ -202,6 +225,31 @@ public actor HarnessManager {
 
     @discardableResult
     private func refreshAuth(_ spec: HarnessSpec) async -> Bool {
+        // When Relay mode is active, ensure the guest config file is synced and report relay status.
+        if var cfg = statuses[spec.kind]?.relay, cfg.enabled,
+           let relayKey = credentials.relayAPIKey(for: spec.kind), !relayKey.isEmpty {
+            if cfg.discoveredModels.isEmpty {
+                let probe = await prober.probe(for: spec.kind, baseURL: cfg.baseURL, apiKey: relayKey)
+                if !probe.models.isEmpty {
+                    cfg.discoveredModels = probe.models
+                    relays.setRelayConfig(cfg, for: spec.kind)
+                    update(spec.kind) { $0.relay = cfg }
+                    if spec.kind == .openCode || spec.kind == .deepSeekHarness,
+                       let resolved = try? HarnessRelayResolver.resolve(for: spec.kind, config: cfg, apiKey: relayKey, probe: probe) {
+                        _ = await runRelayWriter(HarnessRelayConfigWriter.makeApplyPayload(spec: resolved, apiKey: relayKey))
+                    }
+                }
+            }
+            let checkPayload = HarnessRelayConfigWriter.makeCheckPayload(for: spec.kind)
+            let isApplied = await runRelayWriter(checkPayload)
+            if !isApplied, let resolved = try? HarnessRelayResolver.resolve(for: spec.kind, config: cfg, apiKey: relayKey) {
+                let applyPayload = HarnessRelayConfigWriter.makeApplyPayload(spec: resolved, apiKey: relayKey)
+                _ = await runRelayWriter(applyPayload)
+            }
+            let summary = Self.relayAuthSummary(for: spec.kind, config: cfg)
+            update(spec.kind) { $0.auth = .loggedIn(summary) }
+            return true
+        }
         guard let script = spec.authStatusScript else { return false }
         update(spec.kind) { if case .unknown = $0.auth { $0.auth = .checking } }
         guard let r = try? await exec(script, env: launchEnvironment(for: spec.kind), timeoutSeconds: 90) else {
@@ -291,6 +339,11 @@ public actor HarnessManager {
     public func startLogin(_ kind: AgentProviderKind, method: HarnessLoginMethod) async throws -> HarnessLogin {
         guard let spec = HarnessCatalog.spec(for: kind) else { throw HarnessManagerError.unknownHarness(kind.rawValue) }
         guard statuses[kind]?.install.isInstalled == true else { throw HarnessManagerError.notInstalled(spec.binary) }
+        // Official login and Relay are mutually exclusive in the CLI's config file: cleanly detach
+        // relay settings before starting interactive sign-in so login reaches the official server.
+        if statuses[kind]?.isRelayActive == true {
+            try? await disableRelay(for: kind, clearSavedConfig: false)
+        }
         if let login, login.isActive { await cancelLogin() }
         let argv = spec.loginArgv(method)
         let sid = Self.loginSessionPrefix + kind.rawValue
@@ -431,6 +484,9 @@ public actor HarnessManager {
         guard let spec = HarnessCatalog.spec(for: kind) else { throw HarnessManagerError.unknownHarness(kind.rawValue) }
         guard let api = spec.apiKey else { throw HarnessManagerError.noAPIKeySupport(spec.binary) }
         let trimmed = key?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let trimmed, !trimmed.isEmpty, statuses[kind]?.isRelayActive == true {
+            try? await disableRelay(for: kind, clearSavedConfig: false)
+        }
         credentials.setAPIKey(trimmed, for: kind)
         update(kind) { $0.hasStoredAPIKey = !(trimmed ?? "").isEmpty }
         if let trimmed, !trimmed.isEmpty, let apply = api.applyScript {
@@ -447,9 +503,12 @@ public actor HarnessManager {
         }
     }
 
-    /// Signs the CLI out (its own logout command) and forgets the stored API key.
+    /// Signs the CLI out (its own logout command), disables any active relay config, and forgets stored keys.
     public func logout(_ kind: AgentProviderKind) async {
         guard let spec = HarnessCatalog.spec(for: kind) else { return }
+        if statuses[kind]?.isRelayActive == true {
+            try? await disableRelay(for: kind, clearSavedConfig: false)
+        }
         credentials.setAPIKey(nil, for: kind)
         update(kind) { $0.hasStoredAPIKey = false }
         if let script = spec.logoutScript, statuses[kind]?.install.isInstalled == true {
@@ -457,6 +516,168 @@ public actor HarnessManager {
         }
         if statuses[kind]?.install.isInstalled == true { await refreshAuth(spec) }
         else { update(kind) { $0.auth = .loggedOut("未安装") } }
+    }
+
+    // MARK: Relay (config-file-only)
+
+    /// Saves and applies a config-file-only relay configuration for `kind` (no local proxy).
+    /// If `apiKey` is nil/empty, reuses the previously stored Keychain relay key for `kind`.
+    @discardableResult
+    public func applyRelay(
+        _ config: HarnessRelayConfig,
+        apiKey: String?,
+        for kind: AgentProviderKind
+    ) async throws -> ResolvedRelaySpec {
+        guard HarnessCatalog.spec(for: kind) != nil else {
+            throw HarnessManagerError.unknownHarness(kind.rawValue)
+        }
+        guard HarnessRelayProtocol.supportsRelay(for: kind) else {
+            throw HarnessRelayError.unsupportedHarness(kind.displayName)
+        }
+        let enteredKey = apiKey?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveKey: String
+        if let enteredKey, !enteredKey.isEmpty {
+            effectiveKey = enteredKey
+        } else if let existing = credentials.relayAPIKey(for: kind), !existing.isEmpty {
+            effectiveKey = existing
+        } else {
+            throw HarnessRelayError.missingAPIKey
+        }
+
+        // Validate baseURL before probing.
+        _ = try HarnessRelayResolver.sanitizeRawURL(config.baseURL)
+
+        // Always run lightweight one-shot probe to discover ALL relay-supported models & auto-infer protocol.
+        let probe = await prober.probe(for: kind, baseURL: config.baseURL, apiKey: effectiveKey)
+
+        let resolved = try HarnessRelayResolver.resolve(
+            for: kind,
+            config: config,
+            apiKey: effectiveKey,
+            probe: probe
+        )
+
+        let applyPayload = HarnessRelayConfigWriter.makeApplyPayload(spec: resolved, apiKey: effectiveKey)
+        try await executeRelayWriter(applyPayload)
+
+        var stored = config
+        stored.enabled = true
+        stored.resolvedProtocol = resolved.effectiveProtocol
+        if !probe.models.isEmpty {
+            stored.discoveredModels = probe.models
+        }
+        credentials.setRelayAPIKey(effectiveKey, for: kind)
+        relays.setRelayConfig(stored, for: kind)
+
+        let summary = Self.relayAuthSummary(for: kind, config: stored)
+        update(kind) {
+            $0.relay = stored
+            $0.hasStoredRelayKey = true
+            $0.auth = .loggedIn(summary)
+        }
+        return resolved
+    }
+
+    /// Re-queries the relay's `/models` endpoint for an active relay and updates the full model list.
+    @discardableResult
+    public func refreshRelayModels(for kind: AgentProviderKind) async throws -> [String] {
+        guard var cfg = statuses[kind]?.relay ?? relays.relayConfig(for: kind), cfg.enabled else {
+            return []
+        }
+        guard let key = credentials.relayAPIKey(for: kind), !key.isEmpty else {
+            throw HarnessRelayError.missingAPIKey
+        }
+        let probe = await prober.probe(for: kind, baseURL: cfg.baseURL, apiKey: key)
+        if !probe.models.isEmpty {
+            cfg.discoveredModels = probe.models
+            relays.setRelayConfig(cfg, for: kind)
+            update(kind) { $0.relay = cfg }
+            // Re-sync OpenCode / DSH config files so newly discovered models appear in their configs too.
+            if kind == .openCode || kind == .deepSeekHarness,
+               let resolved = try? HarnessRelayResolver.resolve(for: kind, config: cfg, apiKey: key, probe: probe) {
+                try? await executeRelayWriter(HarnessRelayConfigWriter.makeApplyPayload(spec: resolved, apiKey: key))
+            }
+        }
+        return cfg.discoveredModels
+    }
+
+    /// Disables relay mode for `kind`, cleanly stripping relay fields from the CLI's native config file
+    /// while preserving all unrelated user settings and official login credentials.
+    public func disableRelay(for kind: AgentProviderKind, clearSavedConfig: Bool = false) async throws {
+        guard let spec = HarnessCatalog.spec(for: kind) else {
+            throw HarnessManagerError.unknownHarness(kind.rawValue)
+        }
+        let previous = statuses[kind]?.relay ?? relays.relayConfig(for: kind)
+        let disablePayload = HarnessRelayConfigWriter.makeDisablePayload(
+            for: kind,
+            clearClaudeBetas: previous?.claudeDisableExperimentalBetas == true
+        )
+        try await executeRelayWriter(disablePayload)
+
+        if clearSavedConfig {
+            credentials.setRelayAPIKey(nil, for: kind)
+            relays.setRelayConfig(nil, for: kind)
+            update(kind) {
+                $0.relay = nil
+                $0.hasStoredRelayKey = false
+            }
+        } else {
+            var kept = previous ?? HarnessRelayConfig()
+            kept.enabled = false
+            relays.setRelayConfig(kept, for: kind)
+            update(kind) {
+                $0.relay = kept
+            }
+        }
+
+        if statuses[kind]?.install.isInstalled == true {
+            await refreshAuth(spec)
+        } else {
+            update(kind) {
+                $0.auth = $0.hasStoredAPIKey ? .loggedIn("API Key（钥匙串）") : .loggedOut("未安装")
+            }
+        }
+    }
+
+    private func executeRelayWriter(_ payload: HarnessRelayConfigWriter.Payload) async throws {
+        let encoded = try HarnessRelayConfigWriter.encodePayload(payload)
+        let r = try await exec(
+            HarnessRelayConfigWriter.execCommand,
+            env: [
+                "MC_RELAY_PAYLOAD": encoded,
+                "MC_RELAY_SCRIPT": HarnessRelayConfigWriter.nodeScript,
+            ],
+            timeoutSeconds: 30
+        )
+        if r.exitCode != 0 {
+            let detail = (r.stderr.isEmpty ? r.stdout : r.stderr)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            throw HarnessRelayError.configWriteFailed(detail.isEmpty ? "exit \(r.exitCode)" : String(detail.suffix(240)))
+        }
+    }
+
+    private func runRelayWriter(_ payload: HarnessRelayConfigWriter.Payload) async -> Bool {
+        guard let encoded = try? HarnessRelayConfigWriter.encodePayload(payload),
+              let r = try? await exec(
+                HarnessRelayConfigWriter.execCommand,
+                env: [
+                    "MC_RELAY_PAYLOAD": encoded,
+                    "MC_RELAY_SCRIPT": HarnessRelayConfigWriter.nodeScript,
+                ],
+                timeoutSeconds: 20
+              ) else {
+            return false
+        }
+        return r.exitCode == 0
+    }
+
+    public nonisolated static func relayAuthSummary(for kind: AgentProviderKind, config: HarnessRelayConfig) -> String {
+        let host = (try? HarnessRelayResolver.sanitizeRawURL(config.baseURL))?.host ?? config.baseURL
+        let proto = config.resolvedProtocol ?? (config.protocolOverride == .auto ? nil : config.protocolOverride)
+        if let proto {
+            return "中转站 · \(host) (\(proto.shortTag))"
+        }
+        return "中转站 · \(host)"
     }
 
     // MARK: Guest notifications

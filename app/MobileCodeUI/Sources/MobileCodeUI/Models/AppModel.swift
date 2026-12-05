@@ -1190,6 +1190,74 @@ public final class AppModel {
         }
     }
 
+    @discardableResult
+    public func saveHarnessRelay(_ kind: AgentProviderKind, config: HarnessRelayConfig, apiKey: String?) async -> Bool {
+        guard let engine else {
+            show(.info, L10n.tr("演示模式下没有虚拟机，无法写入中转站配置", "No VM in Demo mode; cannot write relay config"))
+            return false
+        }
+        do {
+            let resolved = try await engine.harnesses.applyRelay(config, apiKey: apiKey, for: kind)
+            let count = harness(kind).relay?.discoveredModels.count ?? resolved.models.count
+            let countNote = count > 0 ? L10n.tr(" · 已获取 \(count) 个模型", " · \(count) models") : ""
+            show(.success, L10n.tr(
+                "\(kind.shortName) 已启用中转站：\(resolved.displayHost)（\(resolved.effectiveProtocol.shortTag)\(countNote)）",
+                "\(kind.shortName) relay enabled: \(resolved.displayHost) (\(resolved.effectiveProtocol.shortTag)\(countNote))"
+            ))
+            return true
+        } catch {
+            show(.error, error.localizedDescription)
+            return false
+        }
+    }
+
+    /// All models discovered from the active relay for `kind` (no artificial cap).
+    public func relayModels(for kind: AgentProviderKind) -> [ACPSelectChoice] {
+        let st = harness(kind)
+        guard st.isRelayActive, let list = st.relay?.discoveredModels, !list.isEmpty else { return [] }
+        return list.map { id in
+            let value = kind == .openCode && !id.contains("/") ? "mobilecode-relay/\(id)" : id
+            return ACPSelectChoice(value: value, name: id)
+        }
+    }
+
+    @discardableResult
+    public func refreshHarnessRelayModels(_ kind: AgentProviderKind, silent: Bool = false) async -> [String] {
+        guard let engine else { return [] }
+        do {
+            let models = try await engine.harnesses.refreshRelayModels(for: kind)
+            if !silent {
+                if models.isEmpty {
+                    show(.warning, L10n.tr("未从中转站获取到模型列表（接口可能未开放 /v1/models）", "No models returned by relay (/v1/models may not be exposed)"))
+                } else {
+                    show(.success, L10n.tr("已从中转站获取 \(models.count) 个模型", "Fetched \(models.count) models from relay"))
+                }
+            }
+            return models
+        } catch {
+            if !silent {
+                show(.error, error.localizedDescription)
+            }
+            return []
+        }
+    }
+
+    @discardableResult
+    public func disableHarnessRelay(_ kind: AgentProviderKind, clearSavedConfig: Bool = false) async -> Bool {
+        guard let engine else {
+            show(.info, L10n.tr("演示模式下没有虚拟机，无法修改中转站配置", "No VM in Demo mode; cannot change relay config"))
+            return false
+        }
+        do {
+            try await engine.harnesses.disableRelay(for: kind, clearSavedConfig: clearSavedConfig)
+            show(.info, L10n.tr("\(kind.shortName) 已停用中转站，已恢复默认配置", "\(kind.shortName) relay disabled; default config restored"))
+            return true
+        } catch {
+            show(.error, error.localizedDescription)
+            return false
+        }
+    }
+
     public func logoutHarness(_ kind: AgentProviderKind) {
         runHarness { await $0.logout(kind) }
     }
@@ -1253,7 +1321,7 @@ public final class AppModel {
         if bootLog.count > 800 { bootLog.removeFirst(bootLog.count - 800) }
     }
 
-    static let version = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "0.1.0"
+    static let version = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "0.2.0"
 
     // MARK: Demo hooks (used by DemoScript)
 

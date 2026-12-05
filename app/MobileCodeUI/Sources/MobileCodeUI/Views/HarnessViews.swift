@@ -21,8 +21,8 @@ struct HarnessListView: View {
                 }
             } footer: {
                 Text(theme.tr(
-                    "CLI 安装在独立数据盘 (/data) 中，重置系统层或升级基础镜像后依然保留。API Key 保存在 iOS 钥匙串，仅在启动对应 CLI 时注入。",
-                    "CLIs are installed on the dedicated /data disk and survive system-layer resets or base image updates. API keys are stored in the iOS Keychain and injected only when launching the matching CLI."
+                    "CLI 安装在独立数据盘 (/data) 中，重置系统层或升级基础镜像后依然保留。每个 CLI 均可选择官方登录或直连中转站（仅修改配置文件，不启动代理）。",
+                    "CLIs are installed on the dedicated /data disk and survive system-layer resets or base image updates. Each CLI supports official sign-in or a direct relay endpoint (config-file only, no local proxy)."
                 ))
             }
             if model.isDemo {
@@ -58,7 +58,14 @@ struct HarnessRowLabel: View {
                 }
                 HStack(spacing: 8) {
                     InstallBadge(install: status.install)
-                    if status.install.isInstalled || status.hasStoredAPIKey { AuthBadge(auth: status.auth) }
+                    if status.isRelayActive {
+                        Text("· " + theme.tr("中转站", "Relay"))
+                            .font(theme.mono(0.72))
+                            .foregroundStyle(theme.success)
+                            .lineLimit(1)
+                    } else if status.install.isInstalled || status.hasStoredAPIKey {
+                        AuthBadge(auth: status.auth)
+                    }
                 }
             }
             Spacer(minLength: 0)
@@ -103,22 +110,73 @@ struct AuthBadge: View {
 // MARK: - Detail
 
 struct HarnessDetailView: View {
+    private enum ConnectionTab: String, CaseIterable, Identifiable {
+        case login
+        case relay
+        var id: String { rawValue }
+    }
+
     @Environment(AppModel.self) private var model
     @Environment(\.theme) private var theme
     let kind: AgentProviderKind
 
+    @State private var connectionTab: ConnectionTab = .login
+    @State private var didInitTab = false
     @State private var apiKey = ""
     @State private var code = ""
     @State private var confirmUninstall = false
     @State private var showArchiveImporter = false
 
+    // Relay form state
+    @State private var relayBaseURL = ""
+    @State private var relayAPIKey = ""
+    @State private var relayProtocol: HarnessRelayProtocol = .auto
+    @State private var relayDefaultModel = ""
+    @State private var relayPreserveExactURL = false
+    @State private var relayClaudeAuthHeader: ClaudeRelayAuthHeader = .auto
+    @State private var relayClaudeDisableBetas = false
+    @State private var relayCodexWebSearch: CodexWebSearchMode = .auto
+    @State private var showRelayAdvanced = false
+    @State private var relayBusy = false
+    @State private var refreshingRelayModels = false
+
     private var spec: HarnessSpec { HarnessCatalog.spec(for: kind)! }
     private var status: HarnessStatus { model.harness(kind) }
     private var login: HarnessLogin? { model.harnessLogin?.kind == kind ? model.harnessLogin : nil }
+    private var supportsRelay: Bool { HarnessRelayProtocol.supportsRelay(for: kind) }
 
     private var isFailed: Bool {
         if case .failed = status.install { return true }
         return false
+    }
+
+    private var draftRelayConfig: HarnessRelayConfig {
+        HarnessRelayConfig(
+            enabled: status.relay?.enabled ?? false,
+            baseURL: relayBaseURL,
+            protocolOverride: relayProtocol,
+            defaultModel: relayDefaultModel,
+            preserveExactURL: relayPreserveExactURL,
+            claudeAuthHeader: relayClaudeAuthHeader,
+            claudeDisableExperimentalBetas: relayClaudeDisableBetas,
+            codexWebSearch: relayCodexWebSearch,
+            resolvedProtocol: status.relay?.resolvedProtocol,
+            discoveredModels: status.relay?.discoveredModels ?? []
+        )
+    }
+
+    private var liveRelayPreview: ResolvedRelaySpec? {
+        try? HarnessRelayResolver.resolve(
+            for: kind,
+            config: draftRelayConfig,
+            apiKey: relayAPIKey.isEmpty ? "placeholder" : relayAPIKey
+        )
+    }
+
+    private var canSaveRelay: Bool {
+        let hasURL = !relayBaseURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let hasKey = !relayAPIKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || status.hasStoredRelayKey
+        return hasURL && hasKey && !relayBusy && !model.isDemo
     }
 
     var body: some View {
@@ -127,18 +185,35 @@ struct HarnessDetailView: View {
             if (status.install.isBusy && status.install != .checking) || (isFailed && !model.terminal.lines.isEmpty) {
                 TerminalTailSection(title: theme.tr("安装输出", "Install Output"))
             }
-            authSection
-            if let login { LoginPanel(login: login, code: $code) }
-            if let api = spec.apiKey { apiKeySection(api) }
+            if supportsRelay {
+                connectionModeSection
+            }
+            if !supportsRelay || connectionTab == .login {
+                authSection
+                if let login { LoginPanel(login: login, code: $code) }
+                if let api = spec.apiKey { apiKeySection(api) }
+            } else {
+                relaySection
+            }
         }
         .themedForm(theme)
         .navigationTitle(spec.binary)
         .navigationBarTitleDisplayMode(.inline)
+        .onAppear {
+            if !didInitTab {
+                didInitTab = true
+                loadRelayDraftFromStatus()
+                connectionTab = (supportsRelay && status.isRelayActive) ? .relay : .login
+            }
+        }
+        .onChange(of: status.relay?.enabled) { _, _ in
+            loadRelayDraftFromStatus()
+        }
         .confirmationDialog(theme.tr("卸载 \(spec.binary)？", "Uninstall \(spec.binary)?"), isPresented: $confirmUninstall, titleVisibility: .visible) {
             Button(theme.tr("卸载", "Uninstall"), role: .destructive) { model.uninstallHarness(kind) }
         } message: {
-            Text(theme.tr("只删除 CLI 本身；登录凭据保留在虚拟机里，钥匙串中的 API Key 也不受影响。",
-                          "Removes only the CLI binary; credentials and Keychain API keys remain untouched."))
+            Text(theme.tr("只删除 CLI 本身；登录凭据与中转站配置保留在虚拟机里，钥匙串中的密钥也不受影响。",
+                          "Removes only the CLI binary; credentials, relay settings, and Keychain keys remain untouched."))
         }
         .fileImporter(
             isPresented: $showArchiveImporter,
@@ -153,6 +228,237 @@ struct HarnessDetailView: View {
             case .failure(let error):
                 model.show(.error, theme.tr("选择压缩包失败：\(error.localizedDescription)", "Failed to select archive: \(error.localizedDescription)"))
             }
+        }
+    }
+
+    private func loadRelayDraftFromStatus() {
+        guard let cfg = status.relay else { return }
+        if relayBaseURL.isEmpty || !cfg.baseURL.isEmpty {
+            relayBaseURL = cfg.baseURL
+        }
+        relayProtocol = cfg.protocolOverride
+        relayDefaultModel = cfg.defaultModel
+        relayPreserveExactURL = cfg.preserveExactURL
+        relayClaudeAuthHeader = cfg.claudeAuthHeader
+        relayClaudeDisableBetas = cfg.claudeDisableExperimentalBetas
+        relayCodexWebSearch = cfg.codexWebSearch
+    }
+
+    private var connectionModeSection: some View {
+        Section {
+            Picker(theme.tr("连接方式", "Connection Mode"), selection: $connectionTab) {
+                Text(spec.loginMethods.isEmpty
+                     ? theme.tr("官方 API Key", "Official Key")
+                     : theme.tr("登录", "Sign In"))
+                    .tag(ConnectionTab.login)
+                Text(theme.tr("中转站", "Relay"))
+                    .tag(ConnectionTab.relay)
+            }
+            .pickerStyle(.segmented)
+            .themedRow(theme)
+        } header: {
+            Text(theme.tr("连接方式", "Connection"))
+        }
+    }
+
+    private var relaySection: some View {
+        Section {
+            HStack {
+                Text(theme.tr("中转状态", "Relay Status"))
+                Spacer()
+                if status.isRelayActive {
+                    Text(theme.tr("已启用", "Active"))
+                        .font(theme.mono(0.76, weight: .semibold))
+                        .foregroundStyle(theme.success)
+                } else {
+                    Text(theme.tr("未启用", "Inactive"))
+                        .font(theme.mono(0.76))
+                        .foregroundStyle(theme.muted)
+                }
+            }
+            .themedRow(theme)
+
+            if status.isRelayActive, case .loggedIn(let summary) = status.auth {
+                Text(summary)
+                    .font(theme.mono(0.76))
+                    .foregroundStyle(theme.muted)
+                    .themedRow(theme)
+            }
+
+            if status.isRelayActive {
+                let discoveredCount = status.relay?.discoveredModels.count ?? 0
+                NavigationLink {
+                    SearchableModelPickerView(
+                        provider: kind,
+                        extraModels: [],
+                        selectedValue: $relayDefaultModel,
+                        preferRawIDs: true
+                    )
+                } label: {
+                    HStack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(theme.tr("中转模型列表", "Relay Models"))
+                            if !relayDefaultModel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                Text(theme.tr("默认：\(relayDefaultModel)", "Default: \(relayDefaultModel)"))
+                                    .font(theme.mono(0.72))
+                                    .foregroundStyle(theme.muted)
+                            }
+                        }
+                        Spacer()
+                        Text(discoveredCount > 0
+                             ? theme.tr("已获取 \(discoveredCount) 个", "\(discoveredCount) models")
+                             : theme.tr("未获取", "Not fetched"))
+                            .font(theme.mono(0.76))
+                            .foregroundStyle(discoveredCount > 0 ? theme.primary : theme.muted)
+                    }
+                }
+                .themedRow(theme)
+
+                Button {
+                    refreshingRelayModels = true
+                    Task {
+                        _ = await model.refreshHarnessRelayModels(kind)
+                        refreshingRelayModels = false
+                    }
+                } label: {
+                    HStack(spacing: 8) {
+                        if refreshingRelayModels {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            Image(systemName: "arrow.clockwise")
+                        }
+                        Text(theme.tr("刷新中转模型列表", "Refresh Relay Models"))
+                    }
+                }
+                .disabled(refreshingRelayModels || model.isDemo)
+                .themedRow(theme)
+            }
+
+            TextField(theme.tr("基础 URL（如 https://api.example.com）", "Base URL (e.g. https://api.example.com)"), text: $relayBaseURL)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .keyboardType(.URL)
+                .themedRow(theme)
+
+            SecureField(
+                status.hasStoredRelayKey
+                    ? theme.tr("API Key（已保存，留空沿用或输入新值）", "API Key (saved — leave blank to keep)")
+                    : theme.tr("API Key（如 sk-…）", "API Key (e.g. sk-…)"),
+                text: $relayAPIKey
+            )
+            .textInputAutocapitalization(.never)
+            .autocorrectionDisabled()
+            .themedRow(theme)
+
+            DisclosureGroup(theme.tr("高级选项", "Advanced Options"), isExpanded: $showRelayAdvanced) {
+                let supported = HarnessRelayProtocol.supportedProtocols(for: kind)
+                Picker(theme.tr("协议", "Protocol"), selection: $relayProtocol) {
+                    ForEach(supported) { p in
+                        Text(theme.tr(p.label, p.englishLabel)).tag(p)
+                    }
+                }
+                if kind == .claudeCode {
+                    Picker(theme.tr("鉴权方式", "Auth Header"), selection: $relayClaudeAuthHeader) {
+                        ForEach(ClaudeRelayAuthHeader.allCases) { h in
+                            Text(theme.tr(h.label, h.englishLabel)).tag(h)
+                        }
+                    }
+                    Toggle(theme.tr("禁用实验性 Beta 头", "Disable Experimental Betas"), isOn: $relayClaudeDisableBetas)
+                }
+                if kind == .codex {
+                    Picker(theme.tr("内置 web_search", "Hosted web_search"), selection: $relayCodexWebSearch) {
+                        ForEach(CodexWebSearchMode.allCases) { m in
+                            Text(theme.tr(m.label, m.englishLabel)).tag(m)
+                        }
+                    }
+                }
+                TextField(theme.tr("默认模型（可选，留空自动）", "Default model (optional)"), text: $relayDefaultModel)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                NavigationLink {
+                    SearchableModelPickerView(
+                        provider: kind,
+                        extraModels: [],
+                        selectedValue: $relayDefaultModel,
+                        preferRawIDs: true
+                    )
+                } label: {
+                    let count = (status.relay?.discoveredModels.isEmpty == false)
+                        ? (status.relay?.discoveredModels.count ?? 0)
+                        : kind.suggestedModels.count
+                    HStack {
+                        Text(theme.tr("从模型列表选择默认模型", "Pick Default Model"))
+                        Spacer()
+                        Text(theme.tr("共 \(count) 个", "\(count)"))
+                            .font(theme.mono(0.76))
+                            .foregroundStyle(theme.muted)
+                    }
+                }
+                Toggle(theme.tr("保持原始 URL（不自动补全路径）", "Preserve Exact URL"), isOn: $relayPreserveExactURL)
+
+                if let preview = liveRelayPreview {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(theme.tr("生效预览", "Resolved Preview"))
+                            .font(theme.mono(0.72, weight: .semibold))
+                            .foregroundStyle(theme.muted)
+                        Text("\(preview.configFilePath)")
+                            .font(theme.mono(0.72))
+                            .foregroundStyle(theme.muted)
+                        Text("\(preview.effectiveProtocol.shortTag) · \(preview.effectiveURL)")
+                            .font(theme.mono(0.72))
+                            .foregroundStyle(theme.text)
+                            .textSelection(.enabled)
+                    }
+                    .padding(.vertical, 4)
+                }
+            }
+            .themedRow(theme)
+
+            HStack(spacing: 10) {
+                Button {
+                    relayBusy = true
+                    let cfg = draftRelayConfig
+                    let enteredKey = relayAPIKey.trimmingCharacters(in: .whitespacesAndNewlines)
+                    Task {
+                        let ok = await model.saveHarnessRelay(kind, config: cfg, apiKey: enteredKey.isEmpty ? nil : enteredKey)
+                        relayBusy = false
+                        if ok { relayAPIKey = "" }
+                    }
+                } label: {
+                    if relayBusy {
+                        HStack(spacing: 6) {
+                            ProgressView().controlSize(.small)
+                            Text(theme.tr("应用中…", "Applying…"))
+                        }
+                    } else {
+                        Text(status.isRelayActive
+                             ? theme.tr("更新中转配置", "Update Relay")
+                             : theme.tr("启用中转站", "Enable Relay"))
+                    }
+                }
+                .buttonStyle(.tuiPrimary)
+                .disabled(!canSaveRelay)
+
+                if status.isRelayActive {
+                    Button(theme.tr("停用", "Disable")) {
+                        relayBusy = true
+                        Task {
+                            _ = await model.disableHarnessRelay(kind, clearSavedConfig: false)
+                            relayBusy = false
+                        }
+                    }
+                    .buttonStyle(.tuiDanger)
+                    .disabled(relayBusy || model.isDemo)
+                }
+            }
+            .themedRow(theme)
+        } header: {
+            Text(theme.tr("中转站配置", "Relay Configuration"))
+        } footer: {
+            Text(theme.tr(
+                "仅需填写基础 URL 与 API Key，协议与路径格式将自动推断。仅修改 \(HarnessRelayResolver.configFileDescription(for: kind))，不运行本地代理。",
+                "Only Base URL and API Key are required; protocol and URL path are inferred automatically. Modifies only \(HarnessRelayResolver.configFileDescription(for: kind)) with no local proxy."
+            ))
         }
     }
 
@@ -203,6 +509,20 @@ struct HarnessDetailView: View {
 
     private var authSection: some View {
         Section {
+            if status.isRelayActive {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(theme.tr("当前正在使用中转站模式。若要切回官方登录，请停用中转站或直接发起下方登录。",
+                                  "Relay mode is currently active. Disable Relay or start an official sign-in below to switch back."))
+                        .font(theme.mono(0.76))
+                        .foregroundStyle(theme.warning)
+                    Button(theme.tr("停用中转站并切回官方", "Disable Relay & Use Official")) {
+                        Task { _ = await model.disableHarnessRelay(kind, clearSavedConfig: false) }
+                    }
+                    .buttonStyle(.tui)
+                    .disabled(model.isDemo)
+                }
+                .themedRow(theme)
+            }
             HStack {
                 Text(theme.tr("登录", "Sign-In"))
                 Spacer()

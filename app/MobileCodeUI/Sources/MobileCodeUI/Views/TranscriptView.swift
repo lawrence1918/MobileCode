@@ -383,49 +383,146 @@ struct ToolLine: View {
     var state: LiveEvent.State? = nil
     @State private var expanded = false
 
+    private struct DisplayParts {
+        let label: String
+        let preview: String
+        let fullBody: String
+        let isExpandable: Bool
+    }
+
     static func icon(for tool: String) -> String {
         let t = tool.lowercased()
+        if t.contains("bash") || t.contains("shell") || t.contains("exec") || t.contains("command") || t.contains("terminal") { return "terminal" }
         if t.contains("read") || t.contains("view") { return "doc.text" }
         if t.contains("write") || t.contains("edit") || t.contains("patch") { return "pencil" }
-        if t.contains("grep") || t.contains("search") || t.contains("glob") || t.contains("list") { return "magnifyingglass" }
-        if t.contains("bash") || t.contains("shell") || t.contains("exec") { return "terminal" }
-        if t.contains("fetch") || t.contains("web") { return "globe" }
+        if t.contains("grep") || t.contains("search") || t.contains("glob") || t.contains("list") || t.contains("find") { return "magnifyingglass" }
+        if t.contains("delete") || t.contains("remove") { return "trash" }
+        if t.contains("fetch") || t.contains("web") || t.contains("http") { return "globe" }
         return "gearshape"
     }
 
-    var body: some View {
-        let lines = detail.components(separatedBy: "\n")
-        VStack(alignment: .leading, spacing: 4) {
-            HStack(alignment: .firstTextBaseline, spacing: 8) {
-                statusGlyph
-                Text(name).foregroundStyle(theme.text)
-                Text(lines.first ?? "").foregroundStyle(theme.muted).lineLimit(1).truncationMode(.middle)
-                Spacer(minLength: 0)
-                if lines.count > 1 {
-                    Image(systemName: expanded ? "chevron.up" : "chevron.down").font(.system(size: 9)).foregroundStyle(theme.muted)
-                }
+    private static func looksLikeShell(_ text: String) -> Bool {
+        if text.contains("&&") || text.contains("||") || text.contains(" | ") || text.contains(">/") || text.contains("2>&1") || text.contains("$(") || text.contains("; ") {
+            return true
+        }
+        let firstLine = text.split(whereSeparator: \.isNewline).first.map(String.init) ?? text
+        let trimmed = firstLine.trimmingCharacters(in: .whitespaces).lowercased()
+        let prefixes = [
+            "echo ", "stat ", "ls ", "cat ", "cd ", "git ", "python", "node ", "npm ", "pnpm ",
+            "bash ", "sh ", "zsh ", "grep ", "rg ", "find ", "curl ", "wget ", "rm ", "cp ",
+            "mv ", "mkdir ", "touch ", "chmod ", "env ", "export ", "set ", "swift ", "xcodebuild "
+        ]
+        return prefixes.contains { trimmed.hasPrefix($0) }
+    }
+
+    private static func inferShortLabel(from oversizedTitle: String) -> String {
+        if looksLikeShell(oversizedTitle) { return "Shell" }
+        let firstWord = oversizedTitle
+            .split(whereSeparator: { $0.isWhitespace || $0.isNewline })
+            .first
+            .map(String.init) ?? ""
+        switch firstWord.lowercased() {
+        case "read", "view": return "Read"
+        case "write", "edit", "patch", "update": return "Edit"
+        case "search", "grep", "find", "list": return "Search"
+        case "delete", "remove": return "Delete"
+        case "fetch", "web": return "Fetch"
+        case "run", "exec", "execute", "bash", "shell": return "Shell"
+        default:
+            return oversizedTitle.contains("\n") ? "Shell" : "Tool"
+        }
+    }
+
+    private var display: DisplayParts {
+        let rawName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawDetail = detail.trimmingCharacters(in: .whitespacesAndNewlines)
+        let nameHasNewline = rawName.contains("\n") || rawName.contains("\r")
+        let nameIsOversized = nameHasNewline || rawName.count > 32 || (Self.looksLikeShell(rawName) && rawName.contains(" "))
+
+        let label: String
+        let fullBody: String
+        if nameIsOversized {
+            label = Self.inferShortLabel(from: rawName)
+            if rawDetail.isEmpty {
+                fullBody = rawName
+            } else if rawDetail.hasPrefix(rawName) || rawDetail.contains(rawName) {
+                fullBody = rawDetail
+            } else if rawName.hasPrefix(rawDetail) {
+                fullBody = rawName
+            } else {
+                fullBody = "\(rawName)\n\(rawDetail)"
             }
-            if expanded && lines.count > 1 {
-                Text(lines.dropFirst().joined(separator: "\n"))
+        } else {
+            label = rawName.isEmpty ? "Tool" : rawName
+            fullBody = (rawDetail == rawName) ? "" : rawDetail
+        }
+
+        let nonEmptyLines = fullBody
+            .components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+        let preview = nonEmptyLines.first ?? ""
+        let isMultiLine = fullBody.contains("\n") || fullBody.contains("\r")
+        let isExpandable = !fullBody.isEmpty && (isMultiLine || preview.count > 40)
+        return DisplayParts(label: label, preview: preview, fullBody: fullBody, isExpandable: isExpandable)
+    }
+
+    var body: some View {
+        let info = display
+        VStack(alignment: .leading, spacing: 6) {
+            Button {
+                if info.isExpandable {
+                    withAnimation(.snappy) { expanded.toggle() }
+                }
+            } label: {
+                HStack(alignment: .center, spacing: 8) {
+                    statusGlyph(for: info.label)
+                    Text(info.label)
+                        .foregroundStyle(theme.text)
+                        .lineLimit(1)
+                        .layoutPriority(1)
+                    if !info.preview.isEmpty {
+                        Text(info.preview)
+                            .foregroundStyle(theme.muted)
+                            .lineLimit(1)
+                            .truncationMode(info.preview.hasPrefix("/") ? .middle : .tail)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    } else {
+                        Spacer(minLength: 0)
+                    }
+                    if info.isExpandable {
+                        Image(systemName: expanded ? "chevron.up" : "chevron.down")
+                            .font(.system(size: 9))
+                            .foregroundStyle(theme.muted)
+                    }
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if expanded && info.isExpandable {
+                Text(info.fullBody)
                     .foregroundStyle(theme.muted)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(8)
+                    .background(theme.panel.opacity(0.6), in: RoundedRectangle(cornerRadius: theme.radius))
                     .padding(.leading, 22)
                     .textSelection(.enabled)
             }
         }
         .font(theme.mono(0.82))
         .padding(.leading, theme.space(4))
-        .contentShape(Rectangle())
-        .onTapGesture { if lines.count > 1 { withAnimation(.snappy) { expanded.toggle() } } }
     }
 
-    @ViewBuilder private var statusGlyph: some View {
+    @ViewBuilder private func statusGlyph(for label: String) -> some View {
         switch state {
         case .running:
             ProgressView().controlSize(.mini).tint(theme.primary).frame(width: 14)
         case .denied:
             Image(systemName: "xmark").font(.system(size: 10, weight: .bold)).foregroundStyle(theme.error).frame(width: 14)
         default:
-            Image(systemName: Self.icon(for: name)).font(.system(size: 10, weight: .semibold)).foregroundStyle(theme.muted).frame(width: 14)
+            Image(systemName: Self.icon(for: label)).font(.system(size: 10, weight: .semibold)).foregroundStyle(theme.muted).frame(width: 14)
         }
     }
 }

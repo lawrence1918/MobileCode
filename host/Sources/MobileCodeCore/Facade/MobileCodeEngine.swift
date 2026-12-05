@@ -35,7 +35,8 @@ public final class MobileCodeEngine: @unchecked Sendable {
         notifications: LocalNotificationDispatcher = SystemNotificationService(),
         gitBackend: GitOperationsBackend? = nil,
         nativeLLMTransport: NativeLLMTransport = OpenAICompatibleTransport(),
-        harnessCredentials: HarnessCredentialStore = KeychainHarnessCredentialStore()
+        harnessCredentials: HarnessCredentialStore = KeychainHarnessCredentialStore(),
+        harnessRelays: HarnessRelayStore = UserDefaultsHarnessRelayStore()
     ) {
         let bus = VirtioSerialBus()
         let portForwarder = SlirpPortForwarder()
@@ -98,7 +99,7 @@ public final class MobileCodeEngine: @unchecked Sendable {
         self.oauthInterceptor = oauthInterceptor
         self.controlPlane = controlPlane
         self.notifications = notifications
-        self.harnesses = HarnessManager(bus: bus, credentials: harnessCredentials)
+        self.harnesses = HarnessManager(bus: bus, credentials: harnessCredentials, relays: harnessRelays)
         self.acpBridge = acpBridge
         self.acpManager = acpManager
         self.diagnostics = diagnostics

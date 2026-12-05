@@ -617,11 +617,20 @@ public actor ACPSessionClient {
         case .toolCall(let incoming):
             var merged: ACPToolCallState
             if var prev = activeToolCalls[incoming.toolCallID] {
-                if !incoming.title.isEmpty && incoming.title != "other" { prev.title = incoming.title }
+                let isGenericIncomingTitle = incoming.title.isEmpty || incoming.title == "other" || incoming.title == "Tool"
+                if !isGenericIncomingTitle {
+                    prev.title = incoming.title
+                } else if prev.title.isEmpty || prev.title == "other" {
+                    prev.title = incoming.title
+                }
                 if incoming.kind != "other" { prev.kind = incoming.kind }
                 prev.status = incoming.status
                 if !incoming.detail.isEmpty {
-                    prev.detail = prev.detail.isEmpty ? incoming.detail : "\(prev.detail)\n\(incoming.detail)"
+                    if prev.detail.isEmpty || incoming.detail.hasPrefix(prev.detail) {
+                        prev.detail = incoming.detail
+                    } else if !prev.detail.contains(incoming.detail) {
+                        prev.detail = "\(prev.detail)\n\(incoming.detail)"
+                    }
                 }
                 if let c = incoming.command { prev.command = c }
                 if !incoming.filePaths.isEmpty { prev.filePaths = incoming.filePaths }
